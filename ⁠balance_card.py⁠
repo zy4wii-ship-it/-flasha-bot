@@ -1,0 +1,262 @@
+import io
+import sqlite3
+import discord
+from PIL import Image, ImageDraw, ImageFont
+
+DB_PATH = "server_bot.db"
+USERS_TABLE = "users"
+
+BG_PALETTES: dict[str, dict[str, tuple[int, int, int]]] = {
+    "dark": {
+        "bg": (28, 28, 32),
+        "panel": (42, 42, 48),
+        "text": (245, 245, 248),
+        "muted": (175, 178, 188),
+        "streak": (124, 74, 38),
+        "rank": (56, 58, 66),
+    },
+    "blue": {
+        "bg": (22, 34, 42),
+        "panel": (32, 48, 58),
+        "text": (242, 248, 252),
+        "muted": (165, 190, 205),
+        "streak": (124, 74, 38),
+        "rank": (40, 86, 112),
+    },
+    "rose": {
+        "bg": (38, 28, 35),
+        "panel": (54, 40, 49),
+        "text": (250, 244, 247),
+        "muted": (195, 172, 184),
+        "streak": (124, 74, 38),
+        "rank": (88, 62, 78),
+    },
+    "brown": {
+        "bg": (36, 29, 28),
+        "panel": (52, 43, 41),
+        "text": (248, 245, 244),
+        "muted": (185, 176, 174),
+        "streak": (124, 74, 38),
+        "rank": (64, 56, 54),
+    },
+}
+
+BORDER_COLORS: dict[str, tuple[int, int, int]] = {
+    "slate": (165, 170, 182),
+    "sky": (68, 174, 226),
+    "pink": (228, 154, 182),
+    "gold": (236, 186, 66),
+    "mint": (82, 206, 152),
+}
+
+
+def init_money_card_columns(db_path: str = DB_PATH, table: str = USERS_TABLE) -> None:
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute(f"PRAGMA table_info({table})")
+    cols = [row[1] for row in cur.fetchall()]
+    if "card_bg" not in cols:
+        cur.execute(f"ALTER TABLE {table} ADD COLUMN card_bg TEXT DEFAULT 'dark'")
+    if "card_border" not in cols:
+        cur.execute(f"ALTER TABLE {table} ADD COLUMN card_border TEXT DEFAULT 'slate'")
+    conn.commit()
+    conn.close()
+
+
+def get_card_prefs(user_id: int, db_path: str = DB_PATH, table: str = USERS_TABLE) -> tuple[str, str]:
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute(f"SELECT card_bg, card_border FROM {table} WHERE user_id = ?", (user_id,))
+    row = cur.fetchone()
+    conn.close()
+    bg = row[0] if row and row[0] else "dark"
+    border = row[1] if row and row[1] else "slate"
+    return bg, border
+
+
+def update_card_pref(user_id: int, field: str, value: str, db_path: str = DB_PATH, table: str = USERS_TABLE) -> None:
+    if field not in ("card_bg", "card_border"):
+        raise ValueError("Invalid field")
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute(
+        f"""
+        INSERT INTO {table} (user_id, {field})
+        VALUES (?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET {field} = excluded.{field}
+        """,
+        (user_id, value),
+    )
+    conn.commit()
+    conn.close()
+
+
+def _load_font(font_path: str | None, size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    if font_path:
+        try:
+            return ImageFont.truetype(font_path, size=size)
+        except OSError:
+            pass
+    return ImageFont.load_default()
+
+
+def _circle_avatar(avatar_bytes: bytes, size: int, border_color: tuple[int, int, int], border_w: int = 5) -> Image.Image:
+    total = size + border_w * 2
+    av = Image.open(io.BytesIO(avatar_bytes)).convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, size, size), fill=255)
+    av.putalpha(mask)
+
+    canvas = Image.new("RGBA", (total, total), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    draw.ellipse((0, 0, total - 1, total - 1), fill=border_color)
+    canvas.paste(av, (border_w, border_w), av)
+    return canvas
+
+
+def render_money_card(
+    username: str,
+    balance: int,
+    money_rank: int,
+    streak_days: int,
+    avatar_bytes: bytes,
+    bg_key: str = "dark",
+    border_key: str = "slate",
+    font_path: str | None = None,
+) -> io.BytesIO:
+    pal = BG_PALETTES.get(bg_key, BG_PALETTES["dark"])
+    border_rgb = BORDER_COLORS.get(border_key, BORDER_COLORS["slate"])
+
+    width, height = 1000, 400
+    card_mask = Image.new("L", (width, height), 0)
+    ImageDraw.Draw(card_mask).rounded_rectangle((0, 0, width, height), radius=36, fill=255)
+
+    img = Image.new("RGBA", (width, height), pal["bg"])
+    draw = ImageDraw.Draw(img)
+
+    f_brand = _load_font(font_path, 22)
+    f_name = _load_font(font_path, 42)
+    f_badge = _load_font(font_path, 22)
+    f_label = _load_font(font_path, 22)
+    f_amount = _load_font(font_path, 54)
+    f_curr = _load_font(font_path, 28)
+
+    draw.text((48, 36), "FLASHA", fill=pal["muted"], font=f_brand)
+
+    av_img = _circle_avatar(avatar_bytes, size=144, border_color=border_rgb, border_w=5)
+    img.paste(av_img, (width - 48 - av_img.width, 32), av_img)
+
+    nb = draw.textbbox((0, 0), username, font=f_name)
+    name_w = nb[2] - nb[0]
+    draw.text((width - 220 - name_w, 44), username, fill=pal["text"], font=f_name)
+
+    streak_txt = "يوم واحد" if streak_days == 1 else f"{streak_days} أيام"
+    rank_txt = f"#{money_rank}"
+
+    sb = draw.textbbox((0, 0), streak_txt, font=f_badge)
+    sw = (sb[2] - sb[0]) + 34
+    sh = 44
+    sx = width - 220 - sw
+    sy = 106
+    draw.rounded_rectangle((sx, sy, sx + sw, sy + sh), radius=22, fill=pal["streak"], outline=border_rgb, width=1)
+    draw.text((sx + (sw - (sb[2] - sb[0])) // 2, sy + 8), streak_txt, fill=pal["text"], font=f_badge)
+
+    rb = draw.textbbox((0, 0), rank_txt, font=f_badge)
+    rw = (rb[2] - rb[0]) + 34
+    rh = 44
+    rx = sx - 12 - rw
+    ry = 106
+    draw.rounded_rectangle((rx, ry, rx + rw, ry + rh), radius=22, fill=pal["rank"], outline=border_rgb, width=1)
+    draw.text((rx + (rw - (rb[2] - rb[0])) // 2, ry + 8), rank_txt, fill=pal["text"], font=f_badge)
+
+    draw.rounded_rectangle((48, 214, width - 48, height - 36), radius=28, fill=pal["panel"], outline=border_rgb, width=1)
+
+    c_center = (width - 118, 290)
+    c_r = 44
+    draw.ellipse((c_center[0] - c_r, c_center[1] - c_r, c_center[0] + c_r, c_center[1] + c_r), fill=border_rgb)
+    for dy in (-10, 2, 14):
+        draw.ellipse((c_center[0] - 20, c_center[1] + dy - 5, c_center[0] + 20, c_center[1] + dy + 7), fill=pal["panel"])
+
+    lbl = "الرصيد"
+    lb = draw.textbbox((0, 0), lbl, font=f_label)
+    draw.text((width - 185 - (lb[2] - lb[0]), 234), lbl, fill=pal["muted"], font=f_label)
+
+    amt_str = f"{balance:,}"
+    curr_str = "ريالات"
+    ab = draw.textbbox((0, 0), amt_str, font=f_amount)
+    cb = draw.textbbox((0, 0), curr_str, font=f_curr)
+    cw = cb[2] - cb[0]
+    aw = ab[2] - ab[0]
+    cx = width - 185 - cw
+    ax = cx - 14 - aw
+    draw.text((cx, 294), curr_str, fill=pal["text"], font=f_curr)
+    draw.text((ax, 266), amt_str, fill=pal["text"], font=f_amount)
+
+    out = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    out.paste(img, (0, 0), card_mask)
+
+    buf = io.BytesIO()
+    out.save(buf, format="PNG")
+    buf.seek(0)
+    return buf
+
+
+class CustomizeModalView(discord.ui.View):
+    def __init__(self, owner_id: int, fetch_data_cb, font_path: str | None = None):
+        super().__init__(timeout=180)
+        self.owner_id = owner_id
+        self.fetch_data_cb = fetch_data_cb
+        self.font_path = font_path
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("هذا التخصيص خاص بصاحب البطاقة فقط.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.select(
+        placeholder="اختر لون الخلفية",
+        options=[
+            discord.SelectOption(label="خلفية داكنة", value="dark"),
+            discord.SelectOption(label="خلفية زرقاء داكنة", value="blue"),
+            discord.SelectOption(label="خلفية وردية داكنة", value="rose"),
+            discord.SelectOption(label="خلفية بنية داكنة", value="brown"),
+        ],
+    )
+    async def select_bg(self, interaction: discord.Interaction, select: discord.ui.Select):
+        update_card_pref(interaction.user.id, "card_bg", select.values[0])
+        await self._refresh_card(interaction, "تم تحديث لون الخلفية لك فقط.")
+
+    @discord.ui.select(
+        placeholder="اختر لون إطار الصورة",
+        options=[
+            discord.SelectOption(label="إطار رمادي", value="slate"),
+            discord.SelectOption(label="إطار أزرق", value="sky"),
+            discord.SelectOption(label="إطار وردي", value="pink"),
+            discord.SelectOption(label="إطار ذهبي", value="gold"),
+            discord.SelectOption(label="إطار أخضر", value="mint"),
+        ],
+    )
+    async def select_border(self, interaction: discord.Interaction, select: discord.ui.Select):
+        update_card_pref(interaction.user.id, "card_border", select.values[0])
+        await self._refresh_card(interaction, "تم تحديث لون إطار الصورة لك فقط.")
+
+    async def _refresh_card(self, interaction: discord.Interaction, confirm_msg: str):
+        await interaction.response.defer(ephemeral=True)
+        member = interaction.user
+        balance, money_rank, streak_days = await self.fetch_data_cb(member.id)
+        bg_key, border_key = get_card_prefs(member.id)
+        avatar_bytes = await member.display_avatar.read()
+        buf = render_money_card(
+            username=member.display_name,
+            balance=balance,
+            money_rank=money_rank,
+            streak_days=streak_days,
+            avatar_bytes=avatar_bytes,
+            bg_key=bg_key,
+            border_key=border_key,
+            font_path=self.font_path,
+        )
+        file = discord.File(fp=buf, filename="money_card.png")
+        await interaction.edit_original_response(attachments=[file], view=self)
+        await interaction.followup.send(confirm_msg, ephemeral=True)
